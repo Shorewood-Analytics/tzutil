@@ -4,20 +4,19 @@ use std::process::Command;
 
 /// Detects the host's configured IANA timezone.
 ///
-/// libc reads /etc/localtime (tzset(3), localtime(5)), so that file decides:
+/// libc reads /etc/localtime (tzset(3), localtime(5)), so it comes first:
 /// 1. /etc/localtime symlink target
 /// 2. /etc/timezone, when /etc/localtime is missing or does not name a zone.
 ///    If /etc/localtime is a file (a copy, or a link outside zoneinfo) whose
-///    data differs from the zone /etc/timezone names, the stale name is not
-///    printed: this is an error.
+///    current rules differ from those of the zone /etc/timezone names, the
+///    stale name is not printed: this is an error.
 /// 3. timedatectl show -p Timezone --value
 /// 4. iana-time-zone crate (fallback; native equivalent of Python's tzlocal)
 ///
 /// A stale /etc/timezone beside a /etc/localtime symlink (as left by
 /// `timedatectl set-timezone` on Debian 12) is ignored with a warning.
 pub fn get_system_timezone() -> Result<String, String> {
-    let zoneinfo = std::env::var_os("TZDIR")
-        .map_or_else(|| PathBuf::from("/usr/share/zoneinfo"), PathBuf::from);
+    let zoneinfo = zoneinfo_dir(std::env::var_os("TZDIR"));
     let detection = detect_from_files(
         Path::new("/etc/localtime"),
         Path::new("/etc/timezone"),
@@ -47,29 +46,39 @@ fn resolve(
     }
 }
 
+/// The tzdata directory: TZDIR when set and not empty (glibc ignores an empty
+/// TZDIR), else /usr/share/zoneinfo.
+fn zoneinfo_dir(tzdir: Option<std::ffi::OsString>) -> PathBuf {
+    tzdir
+        .filter(|dir| !dir.is_empty())
+        .map_or_else(|| PathBuf::from("/usr/share/zoneinfo"), PathBuf::from)
+}
+
 /// What /etc/localtime and /etc/timezone say together.
 #[derive(Debug, PartialEq)]
 enum FileDetection {
     /// A zone name, and a warning for stderr when /etc/timezone was ignored.
     Found(String, Option<String>),
-    /// /etc/timezone names a zone whose data differs from /etc/localtime.
+    /// /etc/timezone names a zone whose current rules differ from /etc/localtime's.
     Conflict(String),
     /// Neither file names a zone.
     NotFound,
 }
 
 /// Decides between /etc/localtime and /etc/timezone. `zoneinfo` is the tzdata
-/// directory used to check a name from /etc/timezone against the data in
-/// /etc/localtime; the paths are parameters so a synthetic root can be tested.
+/// directory used to check a name from /etc/timezone against /etc/localtime;
+/// the paths are parameters so a synthetic root can be tested.
 fn detect_from_files(localtime: &Path, timezone: &Path, zoneinfo: &Path) -> FileDetection {
     let named = detect_from_etc_timezone(timezone);
     if let Some(tz) = detect_from_etc_localtime(localtime) {
-        // An alias (US/Mountain beside America/Denver) has the same data and is not stale.
+        // An alias (US/Mountain beside America/Denver) has the same rules and is not stale.
         let warning = named
-            .filter(|name| *name != tz && !same_data(localtime, &zoneinfo.join(name)))
+            .filter(|name| {
+                *name != tz && compare_zones(localtime, &zoneinfo.join(name)) != Rules::Same
+            })
             .map(|name| {
                 format!(
-                    "ignoring {} ({name}): {} points to {tz}, which is what libc uses",
+                    "ignoring {} ({name}): {} points to {tz}",
                     timezone.display(),
                     localtime.display()
                 )
@@ -79,27 +88,84 @@ fn detect_from_files(localtime: &Path, timezone: &Path, zoneinfo: &Path) -> File
     let Some(name) = named else {
         return FileDetection::NotFound;
     };
-    // /etc/localtime exists but names no zone: a copied file, or a link outside zoneinfo.
-    // Its data is what libc uses, so a name whose data differs is stale. A name whose
-    // zone file cannot be read cannot be checked and is kept, as before.
-    if fs::metadata(localtime).is_ok_and(|meta| meta.is_file()) {
-        if let (Ok(local), Ok(zone)) = (fs::read(localtime), fs::read(zoneinfo.join(&name))) {
-            if local != zone {
-                return FileDetection::Conflict(format!(
-                    "{} names {name}, but {} holds a different zone's data, and libc uses {1}; \
-                     make {1} a symlink to the intended zone or correct {0}",
-                    timezone.display(),
-                    localtime.display()
-                ));
-            }
-        }
+    // /etc/localtime names no zone (a copied file, or a link outside zoneinfo), and
+    // libc uses its rules. A name with different current rules is stale. The copy
+    // may come from another tzdata build (a host's file mounted into a container),
+    // so differing bytes alone prove nothing. A name that cannot be checked is
+    // kept, as before.
+    match compare_zones(localtime, &zoneinfo.join(&name)) {
+        Rules::Different {
+            local,
+            named: theirs,
+        } => FileDetection::Conflict(format!(
+            "{} names {name} (rules {theirs:?}), but {} has different current rules \
+             ({local:?}), and libc uses {1}; correct {0} or point {1} at the intended zone",
+            timezone.display(),
+            localtime.display()
+        )),
+        Rules::Same | Rules::Unknown => FileDetection::Found(name, None),
     }
-    FileDetection::Found(name, None)
 }
 
-/// Whether two files can both be read and hold the same bytes.
-fn same_data(a: &Path, b: &Path) -> bool {
-    matches!((fs::read(a), fs::read(b)), (Ok(x), Ok(y)) if x == y)
+/// How two zone files compare.
+#[derive(Debug, PartialEq)]
+enum Rules {
+    /// Same bytes, or the same current rules (TZif footer).
+    Same,
+    /// Both have a TZif footer, and the footers differ.
+    Different { local: String, named: String },
+    /// A file is unreadable, too large, not TZif, or has no footer to compare.
+    Unknown,
+}
+
+fn compare_zones(local: &Path, named: &Path) -> Rules {
+    let (Some(a), Some(b)) = (read_zone_file(local), read_zone_file(named)) else {
+        return Rules::Unknown;
+    };
+    if a == b {
+        return Rules::Same;
+    }
+    match (tzif_footer(&a), tzif_footer(&b)) {
+        (Some(x), Some(y)) if x == y => Rules::Same,
+        (Some(x), Some(y)) => Rules::Different {
+            local: String::from_utf8_lossy(x).into_owned(),
+            named: String::from_utf8_lossy(y).into_owned(),
+        },
+        _ => Rules::Unknown,
+    }
+}
+
+/// Zone files are a few kilobytes; anything larger is not read.
+const MAX_ZONE_FILE_BYTES: u64 = 1 << 20;
+
+/// Reads a regular file of at most MAX_ZONE_FILE_BYTES (not a directory or device).
+fn read_zone_file(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_ZONE_FILE_BYTES {
+        return None;
+    }
+    let mut data = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(MAX_ZONE_FILE_BYTES + 1)
+        .read_to_end(&mut data)
+        .ok()?;
+    (data.len() as u64 <= MAX_ZONE_FILE_BYTES).then_some(data)
+}
+
+/// The footer of a TZif version 2+ file (RFC 8536 section 3.3): a POSIX TZ
+/// string, between newlines at the end of the file, giving the zone's current
+/// rules. None for version 1, for anything that is not TZif, and for an empty
+/// footer, which gives no rules to compare.
+fn tzif_footer(data: &[u8]) -> Option<&[u8]> {
+    if data.len() < 5 || &data[..4] != b"TZif" || !data[4].is_ascii_digit() || data[4] < b'2' {
+        return None;
+    }
+    let body = data.strip_suffix(b"\n")?;
+    // The TZ string holds no newline, so the last one before it opens the footer.
+    let footer = &body[body.iter().rposition(|&byte| byte == b'\n')? + 1..];
+    (!footer.is_empty()).then_some(footer)
 }
 
 fn detect_from_etc_timezone(path: &Path) -> Option<String> {
@@ -202,12 +268,22 @@ mod tests {
     use std::os::unix::fs::symlink;
     use tempfile::tempdir;
 
-    /// Writes a fake tzdata file at `<root>/usr/share/zoneinfo/<zone>`,
-    /// creating its parent directories, and returns its path.
+    /// A TZif v2 file shaped like the real ones: header, body, then the footer
+    /// (the zone's current rules) between newlines.
+    fn tzif(body: &str, footer: &str) -> Vec<u8> {
+        format!("TZif2{body}\n{footer}\n").into_bytes()
+    }
+
+    /// Writes a fake tzdata file at `<root>/usr/share/zoneinfo/<zone>`, with
+    /// rules of its own, creating its parent directories, and returns its path.
     fn fake_zone(root: &Path, zone: &str) -> PathBuf {
         let path = root.join("usr/share/zoneinfo").join(zone);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, format!("fake tzdata for {zone}")).unwrap();
+        fs::write(
+            &path,
+            tzif(&format!("data for {zone}"), &format!("RULES-{zone}")),
+        )
+        .unwrap();
         path
     }
 
@@ -624,7 +700,11 @@ mod tests {
             fs::write(&timezone, "Etc/UTC\n").unwrap();
             match detect_from_files(&localtime, &timezone, &zoneinfo) {
                 FileDetection::Conflict(error) => {
-                    assert!(error.contains("names Etc/UTC"), "{error}")
+                    assert!(error.contains("names Etc/UTC"), "{error}");
+                    assert!(
+                        error.contains("RULES-Etc/UTC") && error.contains("RULES-America/Denver"),
+                        "{error}"
+                    );
                 }
                 other => panic!("expected a conflict, got {other:?}"),
             }
@@ -636,7 +716,7 @@ mod tests {
             let (localtime, timezone, zoneinfo) = paths(dir.path());
             let custom = dir.path().join("opt/custom-zone");
             fs::create_dir_all(custom.parent().unwrap()).unwrap();
-            fs::write(&custom, "custom tzdata").unwrap();
+            fs::write(&custom, tzif("custom", "CUSTOM0")).unwrap();
             symlink(&custom, &localtime).unwrap();
             fake_zone(dir.path(), "Etc/UTC");
             fs::write(&timezone, "Etc/UTC\n").unwrap();
@@ -678,6 +758,106 @@ mod tests {
             assert_eq!(
                 detect_from_files(&localtime, &timezone, &zoneinfo),
                 FileDetection::NotFound
+            );
+        }
+
+        #[test]
+        fn a_copy_from_another_tzdata_build_with_the_same_rules_is_not_a_conflict() {
+            // A host's /etc/localtime mounted into a container whose tzdata is another build.
+            let dir = tempdir().unwrap();
+            let (localtime, timezone, zoneinfo) = paths(dir.path());
+            fake_zone(dir.path(), "America/Denver");
+            fs::write(&localtime, tzif("another build", "RULES-America/Denver")).unwrap();
+            fs::write(&timezone, "America/Denver\n").unwrap();
+            assert_eq!(
+                detect_from_files(&localtime, &timezone, &zoneinfo),
+                FileDetection::Found("America/Denver".into(), None)
+            );
+        }
+
+        #[test]
+        fn a_copy_that_is_not_tzif_keeps_the_name() {
+            // An empty /etc/localtime: libc falls back to UTC, and nothing can be compared.
+            let dir = tempdir().unwrap();
+            let (localtime, timezone, zoneinfo) = paths(dir.path());
+            fake_zone(dir.path(), "Etc/UTC");
+            fs::write(&localtime, "").unwrap();
+            fs::write(&timezone, "Etc/UTC\n").unwrap();
+            assert_eq!(
+                detect_from_files(&localtime, &timezone, &zoneinfo),
+                FileDetection::Found("Etc/UTC".into(), None)
+            );
+        }
+
+        #[test]
+        fn a_stale_name_from_another_build_with_the_same_rules_gives_no_warning() {
+            let dir = tempdir().unwrap();
+            let (localtime, timezone, zoneinfo) = paths(dir.path());
+            symlink(fake_zone(dir.path(), "America/Denver"), &localtime).unwrap();
+            let alias = fake_zone(dir.path(), "US/Mountain");
+            fs::write(alias, tzif("other bytes", "RULES-America/Denver")).unwrap();
+            fs::write(&timezone, "US/Mountain\n").unwrap();
+            assert_eq!(
+                detect_from_files(&localtime, &timezone, &zoneinfo),
+                FileDetection::Found("America/Denver".into(), None)
+            );
+        }
+    }
+
+    mod zone_file_tests {
+        use super::*;
+
+        #[test]
+        fn footer_is_the_last_line_of_a_v2_or_later_file() {
+            assert_eq!(
+                tzif_footer(b"TZif2\x00\n\x01data\nMST7MDT,M3.2.0,M11.1.0\n"),
+                Some(&b"MST7MDT,M3.2.0,M11.1.0"[..])
+            );
+            assert_eq!(tzif_footer(b"TZif3data\nUTC0\n"), Some(&b"UTC0"[..]));
+        }
+
+        #[test]
+        fn no_footer_for_v1_non_tzif_empty_footer_or_no_final_newline() {
+            assert_eq!(tzif_footer(b"TZif\x00data\nUTC0\n"), None);
+            assert_eq!(tzif_footer(b"TZif1data\nUTC0\n"), None);
+            assert_eq!(tzif_footer(b"not tzif\nUTC0\n"), None);
+            assert_eq!(tzif_footer(b"ABCD2data\nUTC0\n"), None);
+            assert_eq!(tzif_footer(b"TZif2data\n\n"), None);
+            assert_eq!(tzif_footer(b"TZif2data\nUTC0"), None);
+            assert_eq!(tzif_footer(b""), None);
+        }
+
+        #[test]
+        fn the_real_tzdata_footer_is_read_when_installed() {
+            let denver = Path::new("/usr/share/zoneinfo/America/Denver");
+            if let Some(data) = read_zone_file(denver) {
+                assert_eq!(tzif_footer(&data), Some(&b"MST7MDT,M3.2.0,M11.1.0"[..]));
+            }
+        }
+
+        #[test]
+        fn only_small_regular_files_are_read() {
+            let dir = tempdir().unwrap();
+            let small = dir.path().join("small");
+            fs::write(&small, "TZif2").unwrap();
+            assert_eq!(read_zone_file(&small), Some(b"TZif2".to_vec()));
+            let large = dir.path().join("large");
+            fs::write(&large, vec![0u8; MAX_ZONE_FILE_BYTES as usize + 1]).unwrap();
+            assert_eq!(read_zone_file(&large), None);
+            assert_eq!(read_zone_file(dir.path()), None); // a directory
+            assert_eq!(read_zone_file(Path::new("/dev/zero")), None); // a device never ends
+            assert_eq!(read_zone_file(Path::new("/dev/null")), None); // an empty device is still not a file
+            assert_eq!(read_zone_file(&dir.path().join("missing")), None);
+        }
+
+        #[test]
+        fn zoneinfo_dir_honours_a_non_empty_tzdir() {
+            let default = PathBuf::from("/usr/share/zoneinfo");
+            assert_eq!(zoneinfo_dir(None), default);
+            assert_eq!(zoneinfo_dir(Some("".into())), default);
+            assert_eq!(
+                zoneinfo_dir(Some("/opt/zoneinfo".into())),
+                PathBuf::from("/opt/zoneinfo")
             );
         }
     }
