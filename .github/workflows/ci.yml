@@ -29,7 +29,7 @@ jobs:
           # LC_ALL=C: match byte-wise, so names that are not valid UTF-8 are checked too.
           # tr: one path per line, as before; a newline inside a path is shown as '?'.
           export LC_ALL=C
-          bad=$(git ls-files -z | grep -zEi '(^|/)(\.DS_Store|\.env(\..+)?|\.netrc|credentials\.json|secrets\.[^/]+|[^/]+\.((db|sqlite3?)(-journal|-wal|-shm)?|duckdb(\.wal)?|mdb|accdb|dump|pgdump|pem|key|p12|pfx))$' | grep -zv '\.env\.example$' | tr '\0\n' '\n?' || true)
+          bad=$(git ls-files -z | grep -zEi '(^|/)(pgdata|postgres-data)/|(^|/)(\.DS_Store|\.env(\..+)?|\.netrc|credentials\.json|secrets\.[^/]+|[^/]+\.((db|sqlite3?)(-journal|-wal|-shm)?|duckdb(\.wal)?|mdb|accdb|dump|pgdump|pem|key|p12|pfx))$' | grep -zv '\.env\.example$' | tr '\0\n' '\n?' || true)
           if [ -n "$bad" ]; then echo "::error::remove from git: $bad"; exit 1; fi
 
   rust:
